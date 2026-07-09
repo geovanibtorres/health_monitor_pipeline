@@ -1,11 +1,13 @@
-table_name,pipeline_group,cadence,sla_warn_hours,sla_fail_hours,producer_type,producer_ref,deep_check_enabled,amount_column,updated_column,owner_email,notes
-dim_customer,dimensions,"every wed,sun 12:30",96,168,scheduled_query,sq_dim_customer,TRUE,,,,"freshness from run_ended_at"
-dim_product,dimensions,every day 08:10,24,48,scheduled_query,sq_dim_product,TRUE,,,,"freshness from run_ended_at"
-raw_billings_source_a,billings,every 8 hours,12,24,scheduled_query,sq_raw_billings_source_a,TRUE,total_amount,extract_date,,every 8 hours
-stg_billings_source_a,billings,every 8 hours,12,24,scheduled_query,sq_stg_billings_source_a,TRUE,total_amount,stg_update_date,,every 8 hours
-stg_billings_source_b,billings,every day 11:30,24,48,scheduled_query,sq_stg_billings_source_b,TRUE,total_amount,stg_update_date,,every day 11:30
-stg_billings_source_c,billings,daily,24,48,tableau_prep,flow_source_c,TRUE,total_amount,stg_update_date,,Prep daily 10:50
-stg_costs,costs,every sat 21:00,168,336,scheduled_query,sq_stg_costs,TRUE,,,,"freshness from run_ended_at"
-stg_orders,orders,every day 08:30,24,48,scheduled_query,sq_stg_orders,TRUE,,,,"freshness from run_ended_at"
-stg_forecast,forecast,every 24 hours,24,48,scheduled_query,sq_stg_forecast,TRUE,,,,"freshness from run_ended_at"
-stn_billings,normalized,every 8 hours,12,24,scheduled_query,sq_stn_billings,TRUE,total_amount,stn_update_date,,every 8 hours
+# depends_on: semicolon-separated upstream table_names (traceability for STEP 2c). Empty when the table has no monitored upstreams.
+table_name,pipeline_group,cadence,sla_warn_hours,sla_fail_hours,producer_type,producer_ref,deep_check_enabled,amount_column,updated_column,owner_email,notes,depends_on
+dim_customer,dimensions,"every wed,sun 12:30",96,168,scheduled_query,sq_dim_customer,TRUE,,,,"freshness from run_ended_at",
+dim_product,dimensions,every day 08:10,24,48,scheduled_query,sq_dim_product,TRUE,,,,"freshness from run_ended_at",
+raw_billings_source_a,billings,every 8 hours,12,24,scheduled_query,sq_raw_billings_source_a,TRUE,total_amount,extract_date,,every 8 hours,
+stg_billings_source_a,billings,every 8 hours,12,24,scheduled_query,sq_stg_billings_source_a,TRUE,total_amount,stg_update_date,,every 8 hours,
+stg_billings_source_b,billings,every day 11:30,24,48,scheduled_query,sq_stg_billings_source_b,TRUE,total_amount,stg_update_date,,every day 11:30,
+stg_billings_source_c,billings,daily,24,48,tableau_prep,flow_source_c,TRUE,total_amount,stg_update_date,,Prep daily 10:50,
+stg_billings_source_d,billings,daily,24,48,alteryx,flow_alteryx_source_d,TRUE,total_amount,stg_update_date,,Alteryx daily 10:50 (external producer),
+stg_costs,costs,every sat 21:00,168,336,scheduled_query,sq_stg_costs,TRUE,,,,"freshness from run_ended_at",stn_billings
+stg_orders,orders,every day 08:30,24,48,scheduled_query,sq_stg_orders,TRUE,,,,"freshness from run_ended_at",
+stg_forecast,forecast,every 24 hours,24,48,scheduled_query,sq_stg_forecast,TRUE,,,,"freshness from run_ended_at",
+stn_billings,normalized,every 8 hours,12,24,scheduled_query,sq_stn_billings,TRUE,total_amount,stn_update_date,,every 8 hours,stg_billings_source_a;stg_billings_source_b;stg_billings_source_c;stg_billings_source_d
