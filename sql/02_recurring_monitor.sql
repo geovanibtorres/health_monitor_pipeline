@@ -31,7 +31,8 @@ INSERT INTO `my-project.analytics.health_monitor`
     run_status, error_message,
     row_count, total_amount_sum, last_updated, row_count_prev, amount_prev,
     freshness_hours, sla_warn_hours, sla_fail_hours,
-    overall_status, severity, root_cause_hint, alert_message, checked_at
+    overall_status, severity, root_cause_hint, alert_message,
+    status_source, dep_cause, checked_at
 )
 WITH
 -- Last BigQuery job per destination table in the last 30 days
@@ -176,16 +177,19 @@ SELECT
                     CAST(freshness_hours AS STRING),'h (>', CAST(sla_warn_hours AS STRING),'h).')
       ELSE NULL
     END AS alert_message,
+    'SELF'                  AS status_source,
+    CAST(NULL AS STRING)    AS dep_cause,
     CURRENT_TIMESTAMP() AS checked_at
 FROM joined;
 
 
 -- ╔══════════════════════════════════════════════════════════════════════════╗
--- ║ STEP 2.1 — PREP STUB INSERT  (RECURRING — runs with SQ, idempotent)      ║
--- ║   Inserts one stub row per Prep table per day (row_count = NULL).        ║
--- ║   STEP 2b detects these stubs and fills row_count, total_amount_sum,     ║
+-- ║ STEP 2.1 — EXTERNAL-PRODUCER STUB INSERT  (RECURRING — runs with SQ)     ║
+-- ║   External producers (Tableau Prep, Alteryx) do NOT appear in           ║
+-- ║   INFORMATION_SCHEMA, so we insert one stub row per table per day        ║
+-- ║   (row_count = NULL). STEP 2b fills row_count, total_amount_sum,         ║
 -- ║   last_updated, freshness_hours, overall_status, severity from the live  ║
--- ║   table via MAX(updated_column). already_today CTE keeps it idempotent.  ║
+-- ║   table via MAX(updated_column). already_today keeps it idempotent.      ║
 -- ╚══════════════════════════════════════════════════════════════════════════╝
 INSERT INTO `my-project.analytics.health_monitor`
 (table_name, pipeline_group, producer_type, execution_id,
@@ -194,24 +198,26 @@ INSERT INTO `my-project.analytics.health_monitor`
  run_status, error_message,
  row_count, total_amount_sum, last_updated, row_count_prev, amount_prev,
  freshness_hours, sla_warn_hours, sla_fail_hours,
- overall_status, severity, root_cause_hint, alert_message, checked_at)
+ overall_status, severity, root_cause_hint, alert_message,
+ status_source, dep_cause, checked_at)
 WITH
 prep_tables AS (
-  SELECT table_name, pipeline_group, sla_warn_hours, sla_fail_hours
+  -- External producers (no BigQuery job): Tableau Prep and Alteryx.
+  SELECT table_name, pipeline_group, producer_type, sla_warn_hours, sla_fail_hours
   FROM `my-project.analytics.monitor_sla_config`
-  WHERE producer_type = 'tableau_prep'
+  WHERE producer_type IN ('tableau_prep', 'alteryx')
 ),
 already_today AS (
   SELECT DISTINCT table_name
   FROM `my-project.analytics.health_monitor`
-  WHERE producer_type = 'tableau_prep'
+  WHERE producer_type IN ('tableau_prep', 'alteryx')
     AND DATE(checked_at) = CURRENT_DATE()
 )
 SELECT
   p.table_name,
   p.pipeline_group,
-  'tableau_prep'                                             AS producer_type,
-  CONCAT('prep-stub-', p.table_name, '-',
+  p.producer_type                                           AS producer_type,
+  CONCAT(p.producer_type, '-stub-', p.table_name, '-',
          FORMAT_DATE('%Y%m%d', CURRENT_DATE()))              AS execution_id,
   CAST(NULL AS TIMESTAMP)                                    AS run_started_at,
   CAST(NULL AS TIMESTAMP)                                    AS run_ended_at,
@@ -233,8 +239,10 @@ SELECT
   p.sla_fail_hours,
   'NO_DATA'                                                  AS overall_status,   -- STEP 2b recalculates
   'P1'                                                       AS severity,         -- STEP 2b recalculates
-  'Prep stub — awaiting STEP 2b deep-check to fill status.' AS root_cause_hint,
+  'External-producer stub — awaiting STEP 2b deep-check to fill status.' AS root_cause_hint,
   CAST(NULL AS STRING)                                       AS alert_message,
+  'SELF'                                                     AS status_source,
+  CAST(NULL AS STRING)                                       AS dep_cause,
   CURRENT_TIMESTAMP()                                        AS checked_at
 FROM prep_tables p
 WHERE p.table_name NOT IN (SELECT table_name FROM already_today);
@@ -289,7 +297,9 @@ DO
                 LIMIT 1
             )
             SELECT
-                t.table_name, t.checked_at, t.producer_type,
+                t.table_name, t.checked_at,
+                -- Treat Alteryx exactly like Tableau Prep for the branching below.
+                IF(t.producer_type IN ('tableau_prep','alteryx'), 'tableau_prep', t.producer_type) AS producer_type,
                 t.sla_warn_hours, t.sla_fail_hours, t.run_ended_at,
                 s.rc, s.amt, s.lu,
                 p.rc_prev, p.amt_prev,
@@ -397,4 +407,75 @@ DO
             WHERE table_name = '%s' AND row_count IS NULL
         """, rec.table_name);
     END;
+END FOR;
+
+
+-- ╔══════════════════════════════════════════════════════════════════════════╗
+-- ║ STEP 2c — DEPENDENCY ROLLUP  (RECURRING — runs RIGHT AFTER Step 2b)       ║
+-- ║   Traceability for tables built from other monitored tables (declared    ║
+-- ║   in monitor_sla_config.depends_on). If ANY upstream dependency is        ║
+-- ║   degraded (WARN / FAIL / NO_DATA) in its latest check, the downstream    ║
+-- ║   table is forced to at least WARN and tagged status_source='INHERITED'   ║
+-- ║   with dep_cause naming the culprit(s).                                   ║
+-- ║                                                                           ║
+-- ║   RULES                                                                    ║
+-- ║     • Inherited problems cap at WARN (P2). Only a table's OWN failure is   ║
+-- ║       a FAIL — keeps noise down and the root cause clear.                 ║
+-- ║     • A table with its OWN non-PASS status keeps it, but still records     ║
+-- ║       dep_cause so the dependency issue stays visible.                     ║
+-- ║     • Auto-recovers: when all upstreams return to PASS, an INHERITED row   ║
+-- ║       reverts to PASS.                                                     ║
+-- ║     • 4 passes so status propagates through multi-level chains             ║
+-- ║       (sources → stn_billings → stg_costs → ...).                          ║
+-- ╚══════════════════════════════════════════════════════════════════════════╝
+FOR pass IN (SELECT n FROM UNNEST([1, 2, 3, 4]) AS n) DO
+  MERGE `my-project.analytics.health_monitor` h
+  USING (
+    WITH latest AS (
+      SELECT table_name, overall_status, status_source, checked_at
+      FROM `my-project.analytics.health_monitor`
+      QUALIFY ROW_NUMBER() OVER (PARTITION BY table_name ORDER BY checked_at DESC) = 1
+    ),
+    -- Comma-separated list of degraded upstreams per downstream table.
+    dep_state AS (
+      SELECT
+        c.table_name AS downstream,
+        STRING_AGG(
+          IF(lu.overall_status IN ('WARN','FAIL','NO_DATA'), dep, NULL),
+          ', ' ORDER BY dep
+        ) AS degraded_upstreams
+      FROM `my-project.analytics.monitor_sla_config` c,
+           UNNEST(c.depends_on) AS dep
+      LEFT JOIN latest lu ON lu.table_name = dep
+      GROUP BY c.table_name
+    )
+    SELECT
+      ld.table_name,
+      ld.checked_at,
+      ld.overall_status AS self_status,
+      d.degraded_upstreams
+    FROM latest ld
+    JOIN dep_state d ON d.downstream = ld.table_name
+  ) src
+  ON h.table_name = src.table_name AND h.checked_at = src.checked_at
+  -- Own status is PASS but an upstream is degraded → inherit WARN.
+  WHEN MATCHED AND src.degraded_upstreams IS NOT NULL AND src.self_status = 'PASS' THEN UPDATE SET
+    overall_status  = 'WARN',
+    severity        = 'P2',
+    status_source   = 'INHERITED',
+    dep_cause       = src.degraded_upstreams,
+    root_cause_hint = CONCAT('Inherited WARN — degraded upstream(s): ', src.degraded_upstreams, '.'),
+    alert_message   = CONCAT('[WARN][P2] ', h.table_name,
+                             ' — degraded upstream(s): ', src.degraded_upstreams, '.')
+  -- Own status is already non-PASS → keep it, just record the dependency cause.
+  WHEN MATCHED AND src.degraded_upstreams IS NOT NULL AND src.self_status != 'PASS' THEN UPDATE SET
+    dep_cause       = src.degraded_upstreams
+  -- Upstreams recovered → revert a previously INHERITED WARN back to PASS.
+  WHEN MATCHED AND src.degraded_upstreams IS NULL AND h.status_source = 'INHERITED' THEN UPDATE SET
+    overall_status  = 'PASS',
+    severity        = 'P3',
+    status_source   = 'SELF',
+    dep_cause       = NULL,
+    root_cause_hint = NULL,
+    alert_message   = NULL;
 END FOR;
